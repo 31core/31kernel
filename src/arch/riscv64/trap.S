@@ -10,6 +10,7 @@
     ld x\n, (\n - 1) * 8(sp)
 .endm
 
+.section .text
 .align 2
 mtrap:
     addi sp, sp, -32 * 8

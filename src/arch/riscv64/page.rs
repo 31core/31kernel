@@ -6,9 +6,10 @@ use crate::{
     address::{PhysPage, PhysicalPage, VirtPage},
     page::{
         PageACL, PageAllocator, Paging,
-        mapping::{Entry, Mapper, Table},
+        mapping::{Entry, EntryType, Mapper, Table},
     },
 };
+use alloc::vec::Vec;
 use core::arch::asm;
 
 pub const MODE_SV39: u64 = 8;
@@ -36,7 +37,7 @@ pub const PTE_U_FLAG: u64 = 1 << 4;
 pub struct PageTableEntry(u64);
 
 impl Entry for PageTableEntry {
-    fn new(page_number: usize, _leaf: bool, mode: &[PageACL]) -> Self {
+    fn new(page_number: usize, _entry_type: EntryType, mode: &[PageACL]) -> Self {
         let mut entry = (page_number as u64) << 10;
         if mode.contains(&PageACL::Read) {
             entry |= PTE_R_FLAG;
@@ -59,8 +60,28 @@ impl Entry for PageTableEntry {
     fn is_valid(&self) -> bool {
         self.0 & PTE_V_FLAG > 0
     }
+    fn is_huge_page_leaf(&self) -> bool {
+        self.0 & (PTE_R_FLAG | PTE_W_FLAG | PTE_X_FLAG) > 0
+    }
     fn page_number(&self) -> PhysPage {
         PhysicalPage(self.0 as usize >> 10)
+    }
+    fn acl(&self) -> Vec<PageACL> {
+        let mut mode = Vec::new();
+
+        if self.0 & PTE_R_FLAG > 0 {
+            mode.push(PageACL::Read);
+        }
+        if self.0 & PTE_W_FLAG > 0 {
+            mode.push(PageACL::Write);
+        }
+        if self.0 & PTE_X_FLAG > 0 {
+            mode.push(PageACL::Execute);
+        }
+        if self.0 & PTE_U_FLAG > 0 {
+            mode.push(PageACL::User);
+        }
+        mode
     }
 }
 
@@ -72,7 +93,6 @@ pub struct Sv39Mapper<E: Entry> {
 
 impl Mapper<PageTableEntry> for Sv39Mapper<PageTableEntry> {
     const LEVEL: usize = 3;
-    const PTES_PER_DIR: usize = 512;
     const PTE_BITS: usize = 9;
     fn new_with_allocator<A>(alloc: &mut A) -> Self
     where

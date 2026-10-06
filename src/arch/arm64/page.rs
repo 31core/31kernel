@@ -6,9 +6,10 @@ use crate::{
     address::{PhysPage, PhysicalPage, VirtPage},
     page::{
         PAGE_BITS, PageACL, PageAllocator, Paging,
-        mapping::{Entry, Mapper, Table},
+        mapping::{Entry, EntryType, Mapper, Table},
     },
 };
+use alloc::vec::Vec;
 use core::arch::asm;
 
 const TYPE_VALID: u64 = 0b01;
@@ -64,33 +65,60 @@ impl Entry for TableDescriptor {
     fn is_valid(&self) -> bool {
         self.0 & TYPE_VALID > 0
     }
-    fn new(page_number: usize, leaf: bool, mode: &[PageACL]) -> Self {
+    fn is_huge_page_leaf(&self) -> bool {
+        self.0 & TYPE_PAGE_ENTRY == 0
+    }
+    fn new(page_number: usize, entry_type: EntryType, mode: &[PageACL]) -> Self {
         let mut descriptor = (page_number as u64) << 12;
+        descriptor |= TYPE_VALID;
 
-        if leaf {
-            if mode.contains(&PageACL::User) {
-                descriptor |= AP1;
+        match entry_type {
+            EntryType::Leaf | EntryType::HugePageLeaf => {
+                if mode.contains(&PageACL::User) {
+                    descriptor |= AP1;
+                }
+                if mode.contains(&PageACL::Write) {
+                    descriptor |= AP2_RW;
+                } else {
+                    descriptor |= AP2_RO;
+                }
+                if !mode.contains(&PageACL::Execute) {
+                    descriptor |= UXN;
+                    descriptor |= PXN;
+                } else if !mode.contains(&PageACL::User) {
+                    descriptor |= UXN;
+                }
+
+                if entry_type == EntryType::HugePageLeaf {
+                    descriptor |= AF | TYPE_BLOCK_ENTRY;
+                } else {
+                    descriptor |= AF | TYPE_PAGE_ENTRY;
+                }
             }
-            if mode.contains(&PageACL::Write) {
-                descriptor |= AP2_RW;
-            } else {
-                descriptor |= AP2_RO;
+            EntryType::Internal => {
+                descriptor |= TYPE_TABLE_ENTRY;
             }
-            if !mode.contains(&PageACL::Execute) {
-                descriptor |= UXN;
-                descriptor |= PXN;
-            } else if !mode.contains(&PageACL::User) {
-                descriptor |= UXN;
-            }
-            descriptor |= AF | TYPE_VALID | TYPE_PAGE_ENTRY;
-        } else {
-            descriptor |= TYPE_VALID | TYPE_TABLE_ENTRY;
         }
 
         Self(descriptor)
     }
     fn page_number(&self) -> PhysPage {
         PhysicalPage(self.0 as usize >> PAGE_BITS)
+    }
+    fn acl(&self) -> Vec<PageACL> {
+        let mut mode = Vec::new();
+
+        mode.push(PageACL::Read);
+        if self.0 & AP1 > 0 {
+            mode.push(PageACL::User);
+        }
+        if self.0 & AP2_RW > 0 {
+            mode.push(PageACL::Write);
+        }
+        if self.0 & UXN == 0 {
+            mode.push(PageACL::Execute);
+        }
+        mode
     }
 }
 
@@ -104,7 +132,6 @@ unsafe impl Send for Arm64Mapper<TableDescriptor> {}
 
 impl Mapper<TableDescriptor> for Arm64Mapper<TableDescriptor> {
     const LEVEL: usize = 4;
-    const PTES_PER_DIR: usize = 512;
     const PTE_BITS: usize = 9;
     fn root_table(&self) -> Table<TableDescriptor> {
         self.root

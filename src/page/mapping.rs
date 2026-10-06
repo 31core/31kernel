@@ -1,5 +1,6 @@
 use super::{PAGE_BITS, PAGE_SIZE, PageACL, PageAllocator, buddy_allocator::BUDDY_ALLOCATOR};
 use crate::address::{PhysAddr, PhysPage, VirtPage, VirtualAddress, VirtualPage};
+use alloc::vec::Vec;
 use core::ptr::addr_of;
 
 macro_rules! map_range_with_alloc {
@@ -23,11 +24,20 @@ const URX: &[PageACL] = &[PageACL::User, PageACL::Read, PageACL::Execute];
 
 const MAX_SUPPORTED_LEVEL: usize = 5;
 
+#[derive(PartialEq)]
+pub enum EntryType {
+    Leaf,
+    HugePageLeaf,
+    Internal,
+}
+
 pub trait Entry: Copy {
-    fn new(page_number: usize, leaf: bool, mode: &[PageACL]) -> Self;
+    fn new(page_number: usize, entry_type: EntryType, mode: &[PageACL]) -> Self;
     fn empty() -> Self;
     fn page_number(&self) -> PhysPage;
     fn is_valid(&self) -> bool;
+    fn is_huge_page_leaf(&self) -> bool;
+    fn acl(&self) -> Vec<PageACL>;
 }
 
 #[repr(transparent)]
@@ -77,7 +87,7 @@ impl<E: Entry> Table<E> {
 
 pub trait Mapper<E: Entry> {
     const LEVEL: usize;
-    const PTES_PER_DIR: usize;
+    const PTES_PER_DIR: usize = 1 << Self::PTE_BITS;
     const PTE_BITS: usize;
     fn root_table(&self) -> Table<E>;
 
@@ -106,14 +116,35 @@ pub trait Mapper<E: Entry> {
             let mut entry = current_table.get_entry(index);
             if !entry.is_valid() {
                 let sub_table = Table::<E>::new(alloc);
-                entry = E::new(sub_table.page_number().0, false, &[]);
+                entry = E::new(sub_table.page_number().0, EntryType::Internal, &[]);
                 current_table.set_entry(index, entry);
             }
             current_table = Table::from_page(VirtPage::from(entry.page_number()));
         }
 
-        let entry = E::new(ppn, true, mode);
+        let entry = E::new(ppn, EntryType::Leaf, mode);
         current_table.set_entry(vpn & (Self::PTES_PER_DIR - 1), entry);
+    }
+
+    fn map_2m<A>(&mut self, alloc: &mut A, vpn: usize, ppn: usize, mode: &[PageACL])
+    where
+        A: PageAllocator,
+    {
+        let mut current_table = self.root_table();
+
+        for level in (2..Self::LEVEL).rev() {
+            let index = (vpn >> (Self::PTE_BITS * level)) & (Self::PTES_PER_DIR - 1);
+            let mut entry = current_table.get_entry(index);
+            if !entry.is_valid() {
+                let sub_table = Table::<E>::new(alloc);
+                entry = E::new(sub_table.page_number().0, EntryType::Internal, &[]);
+                current_table.set_entry(index, entry);
+            }
+            current_table = Table::from_page(VirtPage::from(entry.page_number()));
+        }
+
+        let entry = E::new(ppn, EntryType::HugePageLeaf, mode);
+        current_table.set_entry((vpn >> Self::PTE_BITS) & (Self::PTES_PER_DIR - 1), entry);
     }
 
     /**
@@ -137,10 +168,20 @@ pub trait Mapper<E: Entry> {
         A: PageAllocator,
     {
         while pages > 0 {
-            self.map_4k(alloc, vpn, ppn, mode);
-            vpn += 1;
-            ppn += 1;
-            pages -= 1;
+            if pages >= Self::PTES_PER_DIR
+                && ppn & (Self::PTES_PER_DIR - 1) == 0
+                && vpn & (Self::PTES_PER_DIR - 1) == 0
+            {
+                self.map_2m(alloc, vpn, ppn, mode);
+                vpn += Self::PTES_PER_DIR;
+                ppn += Self::PTES_PER_DIR;
+                pages -= Self::PTES_PER_DIR;
+            } else {
+                self.map_4k(alloc, vpn, ppn, mode);
+                vpn += 1;
+                ppn += 1;
+                pages -= 1;
+            }
         }
     }
 
@@ -202,6 +243,26 @@ pub trait Mapper<E: Entry> {
 
             if level == 0 {
                 page_tables[level].set_entry(index, E::empty());
+            }
+            /* 2mb huge page entry */
+            else if level == 1 && page_tables[level].get_entry(index).is_huge_page_leaf() {
+                let acl = page_tables[level].get_entry(index).acl();
+                let offset = vpn % Self::PTES_PER_DIR;
+                let ppn_start = page_tables[level].get_entry(index).page_number().0 - offset;
+                let vpn_start = vpn - offset;
+                page_tables[level].set_entry(index, E::empty());
+
+                for i in 0..offset {
+                    let vpn = vpn_start + i;
+                    let ppn = ppn_start + i;
+                    self.map_4k(alloc, vpn, ppn, &acl);
+                }
+                for i in offset + 1..Self::PTES_PER_DIR {
+                    let vpn = vpn_start + i;
+                    let ppn = ppn_start + i;
+                    self.map_4k(alloc, vpn, ppn, &acl);
+                }
+                break;
             } else {
                 let entry = page_tables[level].get_entry(index);
                 page_tables[level - 1] = Table::from_page(VirtPage::from(entry.page_number()));
@@ -241,16 +302,19 @@ pub trait Mapper<E: Entry> {
         page_tables[current_level] = self.root_table();
 
         loop {
+            /* the table contains leaf entries */
             if current_level == 1 {
                 for index in 0..Self::PTES_PER_DIR {
                     let entry = page_tables[current_level].get_entry(index);
-                    if entry.is_valid() {
+                    if entry.is_valid() && !entry.is_huge_page_leaf() {
                         alloc.free_pages(VirtPage::from(entry.page_number()).0, 1);
                     }
                 }
                 current_level += 1;
                 indexes[current_level] += 1;
-            } else if indexes[current_level] == Self::PTES_PER_DIR {
+            }
+            /* move to upper level if moved to last entry in the table */
+            else if indexes[current_level] == Self::PTES_PER_DIR {
                 alloc.free_pages(
                     VirtPage::from(page_tables[current_level].page_number()).0,
                     1,
@@ -259,14 +323,21 @@ pub trait Mapper<E: Entry> {
                     break;
                 }
                 indexes[current_level] = 0;
+                indexes[current_level + 1] += 1;
                 current_level += 1;
-                indexes[current_level] += 1;
-            } else if !page_tables[current_level]
+            }
+            /* not a valid entry, move to next entry horizontally */
+            else if !page_tables[current_level]
                 .get_entry(indexes[current_level])
                 .is_valid()
+                || page_tables[current_level]
+                    .get_entry(indexes[current_level])
+                    .is_huge_page_leaf()
             {
                 indexes[current_level] += 1;
-            } else {
+            }
+            /* move to lower level */
+            else {
                 let entry = page_tables[current_level].get_entry(indexes[current_level]);
                 current_level -= 1;
                 page_tables[current_level] = Table::from_page(VirtPage::from(entry.page_number()));
