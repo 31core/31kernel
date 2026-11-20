@@ -71,18 +71,20 @@ fn calc_header_padding(align: usize) -> usize {
 
 /**
  * A cache cell with the following structure.
+ *
  * Allocated cell:
  * ```
- * +------------------------------------------+
- * | Cache manager pointer | Padding | Object |
- * +------------------------------------------+
+ * +----------------------+---------+--------+
+ * | CacheManager pointer | Padding | Object |
+ * +----------------------+---------+--------+
  * ```
+ * Where `len(pointer)` + `len(padding)` is equal to the alignment of object.
  *
  * Unallocated cell:
  * ```
- * +-----------------------------+
+ * +--------------+--------------+
  * | Next pointer | Unused space |
- * +-----------------------------+
+ * +--------------+--------------+
  * ```
  */
 struct CacheCell {
@@ -107,6 +109,15 @@ impl CacheCell {
 
 /**
  * An allocator for certain fix-sized cells.
+ *
+ * On page layout:
+ * ```
+ * +--------+---------+--------+--------+-----+--------+
+ * | Header | Padding | Cell 1 | Cell 2 | ... | Cell N |
+ * +--------+---------+--------+--------+-----+--------+
+ * ```
+ *
+ * Where `len(header)` + `len(padding)` is equal to multiple of cell size.
  */
 struct CachePage {
     /** Address of the first page. */
@@ -201,9 +212,11 @@ pub struct CacheManager {
      * allocated but not full caches for `idx` cell size.
      */
     next_partial_free: [Option<NonNull<Self>>; SIZE_CLASS_COUNT],
+    prev_partial_free: [Option<NonNull<Self>>; SIZE_CLASS_COUNT],
     partial_counts: [usize; SIZE_CLASS_COUNT],
     /** Next pointer of a linked table maintaining a list of `CacheManager`s with at least one free cache slots. */
     next_free: Option<NonNull<Self>>,
+    prev_free: Option<NonNull<Self>>,
     /** Number of allocated cache slots. */
     used_slots: usize,
 }
@@ -215,9 +228,11 @@ impl Default for CacheManager {
             next: None,
             prev: None,
             next_partial_free: [None; SIZE_CLASS_COUNT],
+            prev_partial_free: [None; SIZE_CLASS_COUNT],
             partial_counts: [0; SIZE_CLASS_COUNT],
             used_slots: 0,
             next_free: None,
+            prev_free: None,
         }
     }
 }
@@ -232,9 +247,6 @@ impl CacheManager {
             }
         }
     }
-}
-
-impl CacheManager {
     fn try_init_next(&mut self) {
         if self.next.is_none() {
             self.next = Some(NonNull::dangling()); // avoid recurssion
@@ -245,9 +257,9 @@ impl CacheManager {
                     prev: NonNull::new(self as *mut Self),
                     next_free: first_mgr(self).next_free,
                     ..Default::default()
-                })
-            };
-            first_mgr_mut(self).next_free = NonNull::new(next);
+                });
+                (*next).insert_to_free_list();
+            }
         }
     }
     fn is_slots_full(&self) -> bool {
@@ -256,6 +268,49 @@ impl CacheManager {
     fn is_global_allocator(&self) -> bool {
         self.prev.is_none() // only the first allocator has null previous pointer
     }
+    fn insert_to_free_list(&mut self) {
+        let first_mgr = unsafe { first_mgr_mut(&mut *core::ptr::addr_of_mut!(*self)) };
+        self.prev_free = None;
+        self.next_free = first_mgr.next_free;
+        first_mgr.next_free = NonNull::new(self as *mut Self);
+    }
+    fn remove_from_free_list(&mut self) {
+        if let Some(prev) = &mut self.prev_free {
+            unsafe {
+                prev.as_mut().next_free = self.next_free;
+            }
+        }
+        if let Some(next) = &mut self.next_free {
+            unsafe {
+                next.as_mut().next_free = self.prev_free;
+            }
+        }
+        self.prev_free = None;
+        self.next_free = None;
+    }
+    fn insert_to_partial_free_list(&mut self, idx: usize) {
+        let first_mgr = unsafe { first_mgr_mut(&mut *core::ptr::addr_of_mut!(*self)) };
+        self.next_partial_free[idx] = first_mgr.next_partial_free[idx];
+        self.prev_partial_free[idx] = None;
+        first_mgr.next_partial_free[idx] = NonNull::new(self as *mut Self);
+    }
+    fn remove_from_partial_free_list(&mut self, idx: usize) {
+        if let Some(prev) = &mut self.prev_partial_free[idx] {
+            unsafe {
+                prev.as_mut().next_partial_free[idx] = self.next_partial_free[idx];
+            }
+        }
+        if let Some(next) = &mut self.next_partial_free[idx] {
+            unsafe {
+                next.as_mut().next_partial_free[idx] = self.prev_partial_free[idx];
+            }
+        }
+        self.prev_partial_free[idx] = None;
+        self.next_partial_free[idx] = None;
+    }
+}
+
+impl CacheManager {
     /** Allocate an object using a free cache. */
     fn cache_alloc(&mut self, cell_size: usize, idx: usize, padding: usize) -> Option<*mut u8> {
         if self.partial_counts[idx] == 0 {
@@ -271,7 +326,7 @@ impl CacheManager {
                     self.partial_counts[idx] -= 1;
                     /* delete current node from partial free list */
                     if self.partial_counts[idx] == 0 {
-                        first_mgr_mut(self).next_partial_free[idx] = self.next_partial_free[idx];
+                        self.remove_from_partial_free_list(idx);
                     }
                 }
                 let obj = CacheCell { ptr };
@@ -299,8 +354,7 @@ impl CacheManager {
 
             /* insert current manager to partial free list */
             if !self.is_global_allocator() && self.partial_counts[idx] == 0 {
-                self.next_partial_free[idx] = first_mgr(self).next_partial_free[idx];
-                first_mgr_mut(self).next_partial_free[idx] = NonNull::new(self as *mut Self);
+                self.insert_to_partial_free_list(idx);
             }
 
             self.add_cache(cache_addr);
@@ -308,7 +362,7 @@ impl CacheManager {
 
             /* delete current manager from free list */
             if self.is_slots_full() {
-                first_mgr_mut(self).next_free = self.next_free;
+                self.remove_from_free_list();
             }
 
             let cell = CacheCell { ptr };
@@ -346,7 +400,6 @@ impl CacheManager {
     fn dealloc(&mut self, ptr: *mut u8, layout: Layout) {
         let padding = calc_header_padding(layout.align());
         let alloc_size = layout.size() + padding + size_of::<*mut Self>();
-        let first_mgr = first_mgr_mut(self);
 
         unsafe {
             if let Some((_, idx)) = size_to_class(alloc_size) {
@@ -363,8 +416,7 @@ impl CacheManager {
                         /* object cache is full */
                         if cache.as_ref().free_count == 0 {
                             if !is_global && mgr.partial_counts[idx] == 0 {
-                                mgr.next_partial_free[idx] = first_mgr.next_partial_free[idx];
-                                first_mgr.next_partial_free[idx] = NonNull::new(mgr_ptr);
+                                (*mgr_ptr).insert_to_partial_free_list(idx);
                             }
                             mgr.partial_counts[idx] += 1;
                         }
@@ -378,27 +430,26 @@ impl CacheManager {
 
                             /* insert the manager to free list */
                             if !is_global && mgr.is_slots_full() {
-                                mgr.next_free = first_mgr.next_free;
-                                first_mgr.next_free = NonNull::new(mgr);
+                                mgr.insert_to_free_list();
                             }
                             mgr.used_slots -= 1;
                             mgr.partial_counts[idx] -= 1;
 
+                            /* remove from partial free list when partial_counts decreases to 0 */
+                            if mgr.partial_counts[idx] == 0 {
+                                mgr.remove_from_partial_free_list(idx);
+                            }
+
                             /* free the manager */
                             if mgr.used_slots == 0
-                                && let Some(mut prev) = mgr.prev
+                                && let Some(prev) = &mut mgr.prev
                             {
                                 prev.as_mut().next = mgr.next;
-
-                                /* delete the manager from free list. */
-                                let mut prev_free = first_mgr.next_free.unwrap();
-                                while let Some(next) = prev_free.as_ref().next_free
-                                    && next.as_ptr() != mgr
-                                {
-                                    prev_free = next;
+                                if let Some(next) = &mut mgr.next {
+                                    next.as_mut().prev = mgr.prev;
                                 }
-                                prev_free.as_mut().next_free = mgr.next_free;
 
+                                mgr.remove_from_free_list();
                                 self.dealloc(mgr_ptr as *mut u8, Layout::new::<Self>());
                             }
                         }
@@ -421,8 +472,10 @@ static mut GLOBAL_ALLOCATOR: GlobalAllocator = {
             next: None,
             prev: None,
             next_partial_free: [None; SIZE_CLASS_COUNT],
+            prev_partial_free: [None; SIZE_CLASS_COUNT],
             partial_counts: [0; SIZE_CLASS_COUNT],
             next_free: None,
+            prev_free: None,
             used_slots: 0,
         }),
     }
