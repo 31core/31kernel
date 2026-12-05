@@ -3,7 +3,7 @@ const MEDELEG_ECALL_U: u64 = 1 << 8;
 
 /**
  * Wrapping for RISC-V 64 assembly instructions
-*/
+ */
 pub mod asm_wrap {
     use core::arch::asm;
 

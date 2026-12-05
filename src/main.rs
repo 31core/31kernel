@@ -54,7 +54,7 @@ const PTR_BYTES: usize = size_of::<usize>();
 
 /**
  * Initialize the CPU
-*/
+ */
 fn cpu_init() {
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -73,7 +73,7 @@ fn cpu_init() {
 
 /**
  * Initialize the SoC
-*/
+ */
 fn soc_init(dtb: &DeviceTree) {
     #[cfg(target_arch = "aarch64")]
     arch::arm64::soc_init(dtb);
@@ -227,7 +227,7 @@ fn clear_bss() {
 
 /**
  * Do cpu idle
-*/
+ */
 fn kernel_wait() {
     unsafe {
         #[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]

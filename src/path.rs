@@ -2,6 +2,7 @@ use alloc::{
     borrow::ToOwned,
     str::Split,
     string::{String, ToString},
+    vec::Vec,
 };
 use core::{borrow::Borrow, ops::Deref, result::Result};
 
@@ -11,19 +12,42 @@ pub struct Path {
 }
 
 impl Path {
-    pub fn new(path: &str) -> &Self {
-        unsafe { &*(path as *const str as *const Path) }
+    pub fn new<S>(path: &S) -> &Self
+    where
+        S: AsRef<str> + ?Sized,
+    {
+        unsafe { &*(path.as_ref() as *const str as *const Path) }
     }
-    pub fn iter(&self) -> Iter<'_> {
-        Iter {
+    pub fn iter(&self) -> PathIter<'_> {
+        PathIter {
             inner: self.inner.split('/'),
         }
     }
-    pub fn starts_with(&self, other: &Self) -> bool {
-        self.inner.starts_with(&other.inner)
+    pub fn starts_with<P>(&self, other: P) -> bool
+    where
+        P: AsRef<Self>,
+    {
+        self.inner.starts_with(&other.as_ref().inner)
     }
     pub fn is_absolute(&self) -> bool {
         self.inner.starts_with("/")
+    }
+    pub fn file_name(&self) -> Option<&str> {
+        self.iter().last()
+    }
+}
+
+impl PartialEq for Path {
+    fn eq(&self, other: &Self) -> bool {
+        let mut other_iter = other.iter();
+
+        for a in self.iter() {
+            if other_iter.next() != Some(a) {
+                return false;
+            }
+        }
+
+        other_iter.next().is_none()
     }
 }
 
@@ -46,19 +70,43 @@ impl AsRef<Path> for PathBuf {
     }
 }
 
-impl<'a> Iterator for Iter<'a> {
+pub struct PathIter<'a> {
+    inner: Split<'a, char>,
+}
+
+impl<'a> Iterator for PathIter<'a> {
     type Item = &'a str;
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next()
+        self.inner.find(|s| !s.is_empty() && *s != ".")
     }
 }
 
-impl<'a> IntoIterator for &'a Path {
-    type Item = &'a str;
-    type IntoIter = Iter<'a>;
+pub struct PathBufIter {
+    inner: Vec<String>,
+}
+
+impl IntoIterator for PathBuf {
+    type Item = String;
+    type IntoIter = PathBufIter;
     fn into_iter(self) -> Self::IntoIter {
-        Iter {
-            inner: self.inner.split('/'),
+        PathBufIter {
+            inner: self
+                .inner
+                .split("/")
+                .filter(|x| !x.is_empty() && *x != ".")
+                .map(|x| x.to_owned())
+                .collect::<Vec<String>>(),
+        }
+    }
+}
+
+impl Iterator for PathBufIter {
+    type Item = String;
+    fn next(&mut self) -> Option<Self::Item> {
+        if !self.inner.is_empty() {
+            Some(self.inner.remove(0))
+        } else {
+            None
         }
     }
 }
@@ -75,19 +123,18 @@ impl PathBuf {
             inner: path.to_string(),
         }
     }
-    pub fn strip_prefix(&self, prefix: &Self) -> Result<Self, ()> {
-        if self.starts_with(prefix) {
+    pub fn strip_prefix<P>(&self, prefix: P) -> Result<Self, ()>
+    where
+        P: AsRef<Path>,
+    {
+        if self.starts_with(&prefix) {
             Ok(Self {
-                inner: self.inner[prefix.inner.len()..].to_string(),
+                inner: self.inner[prefix.as_ref().inner.len()..].to_string(),
             })
         } else {
             Err(())
         }
     }
-}
-
-pub struct Iter<'a> {
-    inner: Split<'a, char>,
 }
 
 impl Deref for PathBuf {
@@ -100,5 +147,11 @@ impl Deref for PathBuf {
 impl Borrow<Path> for PathBuf {
     fn borrow(&self) -> &Path {
         Path::new(&self.inner)
+    }
+}
+
+impl PartialEq for PathBuf {
+    fn eq(&self, other: &Self) -> bool {
+        self.deref() == other.deref()
     }
 }

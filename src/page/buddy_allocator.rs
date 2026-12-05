@@ -20,7 +20,7 @@ pub static BUDDY_ALLOCATOR: Global<BuddyAllocator> = Spinlock::new(BuddyAllocato
 #[derive(Debug, Clone, Copy)]
 /**
  * Free list node for the buddy allocator.
-*/
+ */
 struct FreeNode {
     page_number: usize,
     next: Option<NonNull<FreeNode>>,
@@ -206,15 +206,21 @@ impl MemoryZone {
 
         let pow_start = pow_final;
         /* merge free list nodes if possible */
-        'pow_loop: for pow in pow_start..BUDDY_ALLOC_MAX_POW {
-            if let Some(mut current) = self.pows[pow] {
+        'pow_loop: for (pow, pow_item) in self
+            .pows
+            .iter_mut()
+            .enumerate()
+            .take(BUDDY_ALLOC_MAX_POW)
+            .skip(pow_start)
+        {
+            if let Some(mut current) = *pow_item {
                 let found_pages = 1 << pow;
 
                 /* left node */
                 if page_relative.is_multiple_of(1 << (pow + 1)) {
                     /* current node is partner node */
                     if page_relative + found_pages == unsafe { current.as_ref().page_number } {
-                        self.pows[pow] = unsafe { current.as_ref().next };
+                        *pow_item = unsafe { current.as_ref().next };
                         node_pool.recycle_node(current);
                         pow_final += 1;
                         pages_count <<= 1;
@@ -239,7 +245,7 @@ impl MemoryZone {
                 else {
                     /* current node is partner node */
                     if unsafe { current.as_ref().page_number } + found_pages == page_relative {
-                        self.pows[pow] = unsafe { current.as_ref().next };
+                        *pow_item = unsafe { current.as_ref().next };
                         node_pool.recycle_node(current);
                         pow_final += 1;
                         page_relative -= pages_count;
@@ -281,7 +287,7 @@ pub fn ceil_to_power_2(mem_size: usize) -> usize {
 
 /**
  * The kernel buddy allocator.
-*/
+ */
 #[derive(Debug)]
 pub struct BuddyAllocator {
     /** Total free pages. */

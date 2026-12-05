@@ -112,7 +112,7 @@ impl Entry for TableDescriptor {
         if self.0 & AP1 > 0 {
             mode.push(PageACL::User);
         }
-        if self.0 & AP2_RW > 0 {
+        if self.0 & AP2_RO == 0 {
             mode.push(PageACL::Write);
         }
         if self.0 & UXN == 0 {

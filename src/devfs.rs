@@ -33,7 +33,12 @@ impl FileSystem for DevFS {
         Err(FsError::NotSupported)
     }
     fn open(&mut self, path: &Path) -> Result<File, FsError> {
-        let dev = path.iter().collect::<Vec<&str>>().get(1).copied().unwrap();
+        let dev = path
+            .iter()
+            .collect::<Vec<&str>>()
+            .first()
+            .copied()
+            .ok_or(FsError::NoSuchFile)?;
         for file_name in DEVFS_FILES {
             if file_name == dev {
                 let fd = self.fds.len() as u64;
@@ -136,7 +141,12 @@ impl FileSystem for DevFS {
         _file_type: FileType,
         id: (usize, usize),
     ) -> Result<(), FsError> {
-        let dev = path.iter().collect::<Vec<&str>>().first().copied().unwrap();
+        let dev = path
+            .iter()
+            .collect::<Vec<&str>>()
+            .first()
+            .copied()
+            .ok_or(FsError::NoSuchFile)?;
         self.devs.insert(dev.to_string(), id);
         Ok(())
     }

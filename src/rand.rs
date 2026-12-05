@@ -59,7 +59,7 @@ pub trait RandomGenerator {
 
 /**
  * An MT19937 random generator
-*/
+ */
 pub struct MT19937 {
     /** the array for the state vector */
     state_array: [u32; N],
@@ -84,11 +84,11 @@ impl RandomGenerator for MT19937 {
     fn seed(&mut self, mut seed: u32) {
         self.state_array[0] = seed;
 
-        for i in 1..N {
+        for (i, state_word) in self.state_array.iter_mut().enumerate().take(N).skip(1) {
             seed = F
                 .wrapping_mul(seed ^ (seed >> (W - 2)))
                 .wrapping_add(i as u32); // Knuth TAOCP Vol2. 3rd Ed. P.106 for multiplier.
-            self.state_array[i] = seed;
+            *state_word = seed;
         }
     }
     fn random_uint32(&mut self) -> u32 {

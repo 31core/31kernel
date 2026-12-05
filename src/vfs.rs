@@ -59,30 +59,30 @@ impl VirtualFileSystem {
         let path = path.as_ref();
         debug_assert!(path.is_absolute());
 
-        let mut found_fs = None;
-        let mut found_fs_id = 0;
-        let mut found_mount_point = None;
+        let mut found_fs = None; // (fs_id, mount_point)
+
         for (fs_id, mpoint) in self.mount_points.iter() {
             if path.starts_with(mpoint) {
-                found_fs_id = *fs_id;
-                found_fs = self.mounted_fs.get_mut(fs_id);
-                found_mount_point = Some(mpoint);
-                break;
+                /* `mpoint.starts_with(mp)` means len(mpoint) > len(mp), that this mount point is
+                longer than currently found mount point */
+                if found_fs.is_some_and(|(_, mp)| mpoint.starts_with(mp)) || found_fs.is_none() {
+                    found_fs = Some((*fs_id, mpoint));
+                }
             }
         }
 
-        if let Some(fs) = found_fs {
-            let prefix = found_mount_point.unwrap();
-            match fs.open(&path.to_owned().strip_prefix(prefix).unwrap()) {
-                Ok(fd) => Ok(VfsFile {
-                    fd,
-                    offset: 0,
-                    fs_id: found_fs_id,
-                }),
-                Err(err) => Err(VfsError::FsError(err)),
-            }
-        } else {
-            Err(VfsError::NotMounted)
+        let (found_fs_id, prefix) = found_fs.ok_or(VfsError::NotMounted)?;
+        let fs = self
+            .mounted_fs
+            .get_mut(&found_fs_id)
+            .ok_or(VfsError::NotMounted)?;
+        match fs.open(&path.to_owned().strip_prefix(prefix).unwrap()) {
+            Ok(fd) => Ok(VfsFile {
+                fd,
+                offset: 0,
+                fs_id: found_fs_id,
+            }),
+            Err(err) => Err(VfsError::FsError(err)),
         }
     }
     pub fn mount<P>(&mut self, fs: Box<dyn FileSystem>, mount_point: P)
@@ -101,14 +101,11 @@ impl VirtualFileSystem {
     where
         P: AsRef<Path>,
     {
-        let mut found_fs_id = None;
-        for (fs_id, mpoint) in self.mount_points.iter() {
-            if mount_point.as_ref().starts_with(mpoint) {
-                found_fs_id = Some(*fs_id);
-                break;
-            }
-        }
-        if let Some(fs_id) = found_fs_id {
+        if let Some(fs_id) = self
+            .mount_points
+            .iter()
+            .find_map(|(fs_id, mpoint)| (mpoint.as_ref() == mount_point.as_ref()).then_some(*fs_id))
+        {
             self.mounted_fs.remove(&fs_id);
             self.mount_points.remove(&fs_id);
         }
@@ -117,12 +114,15 @@ impl VirtualFileSystem {
     where
         P: AsRef<Path>,
     {
-        for (fs_id, mpoint) in self.mount_points.iter() {
-            if mount_point.as_ref().starts_with(mpoint) {
-                return self.mounted_fs.get_mut(fs_id);
-            }
+        if let Some(fs_id) = self
+            .mount_points
+            .iter()
+            .find_map(|(fs_id, mpoint)| (mount_point.as_ref() == mpoint.as_ref()).then_some(*fs_id))
+        {
+            self.mounted_fs.get_mut(&fs_id)
+        } else {
+            None
         }
-        None
     }
     pub fn read(&mut self, fd: &mut VfsFile, buf: &mut [u8]) -> Result<u64, FsError> {
         match self
