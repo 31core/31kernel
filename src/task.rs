@@ -236,8 +236,8 @@ impl FdTable {
     pub fn get_mut(&mut self, fd: usize) -> Option<&mut VfsFile> {
         self.fds.get_mut(&fd)
     }
-    pub fn remove(&mut self, fd: usize) {
-        self.fds.remove(&fd);
+    pub fn remove(&mut self, fd: usize) -> Option<VfsFile> {
+        self.fds.remove(&fd)
     }
 }
 

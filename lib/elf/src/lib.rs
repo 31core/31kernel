@@ -74,10 +74,14 @@ pub enum ElfType {
 pub enum ElfMachine {
     NoSpec,
     X86,
+    PowerPC,
+    PowerPC64,
+    S390,
     Arm,
     X86_64,
     Arm64,
     Riscv,
+    LoongArch,
 }
 
 #[derive(Debug, PartialEq)]
@@ -119,10 +123,14 @@ impl Elf {
         let e_machine = match int!(u16, bytes, 18, endian) {
             0x00 => ElfMachine::NoSpec,
             0x03 => ElfMachine::X86,
+            0x14 => ElfMachine::PowerPC,
+            0x15 => ElfMachine::PowerPC64,
+            0x16 => ElfMachine::S390,
             0x28 => ElfMachine::Arm,
             0x3e => ElfMachine::X86_64,
             0xb7 => ElfMachine::Arm64,
             0xf3 => ElfMachine::Riscv,
+            0x102 => ElfMachine::LoongArch,
             arch => return Err(ElfError::InvalidArchitecture(arch)),
         };
 

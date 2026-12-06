@@ -8,7 +8,7 @@ use crate::{
     lock_uinit,
     path::Path,
     rand::{GLOBAL_RNG, RandomGenerator},
-    vfs::{File, FileSystem, FileType, FsError},
+    vfs::{FileSystem, FileType, FsError},
 };
 use alloc::{
     collections::BTreeMap,
@@ -19,107 +19,104 @@ use core::result::Result;
 
 pub const CHAR_DEV_MAJOR: usize = 1;
 
-#[derive(Default)]
 pub struct DevFS {
-    pub fds: BTreeMap<u64, String>,
+    pub inodes: BTreeMap<u64, String>,
     /** Name => (Major, Minor) */
     pub devs: BTreeMap<String, (usize, usize)>,
 }
 
 const DEVFS_FILES: [&str; 5] = ["zero", "null", "kmsg", "random", "urandom"];
 
+impl Default for DevFS {
+    fn default() -> Self {
+        let mut inodes = BTreeMap::new();
+        let mut devs = BTreeMap::new();
+        for (i, file_name) in DEVFS_FILES.iter().enumerate() {
+            inodes.insert(i as u64, file_name.to_string());
+            devs.insert(file_name.to_string(), (1, i));
+        }
+
+        Self { inodes, devs }
+    }
+}
+
 impl FileSystem for DevFS {
-    fn create(&mut self, _path: &Path) -> Result<File, FsError> {
+    fn create(&mut self, _path: &Path) -> Result<u64, FsError> {
         Err(FsError::NotSupported)
     }
-    fn open(&mut self, path: &Path) -> Result<File, FsError> {
+    fn open(&mut self, path: &Path) -> Result<u64, FsError> {
         let dev = path
             .iter()
             .collect::<Vec<&str>>()
             .first()
             .copied()
             .ok_or(FsError::NoSuchFile)?;
-        for file_name in DEVFS_FILES {
-            if file_name == dev {
-                let fd = self.fds.len() as u64;
-                self.fds.insert(fd, String::from(file_name));
-                return Ok(File {
-                    fd,
-                    r#type: FileType::CharDev,
-                });
+
+        let inode = self
+            .inodes
+            .iter()
+            .find_map(|(inode, file_name)| (file_name.as_str() == dev).then_some(*inode))
+            .ok_or(FsError::NoSuchFile)?;
+
+        Ok(inode)
+    }
+    fn read(&mut self, inode: u64, buf: &mut [u8], mut offset: u64) -> Result<u64, FsError> {
+        let dev_name = self.inodes.get(&inode).ok_or(FsError::NoSuchFile)?;
+        match dev_name.as_str() {
+            "zero" => {
+                buf.fill(0);
+
+                Ok(buf.len() as u64)
             }
-        }
-        if let Some(_dev) = self.devs.get(dev) {
-            let fd = self.fds.len() as u64;
-            self.fds.insert(fd, String::from(dev));
-            return Ok(File {
-                fd,
-                r#type: FileType::CharDev,
-            });
-        }
-        Err(FsError::NoSuchFile)
-    }
-    fn read(&mut self, fd: &File, buf: &mut [u8], mut offset: u64) -> Result<u64, FsError> {
-        match self.fds.get(&fd.fd) {
-            Some(file_name) => match &file_name[..] {
-                "zero" => {
-                    buf.fill(0);
-
-                    Ok(buf.len() as u64)
-                }
-                "kmsg" => {
-                    let mut buf_off = 0;
-                    let kmsg = KMSG.lock();
-                    for msg_entry in kmsg.get_messages() {
-                        if buf_off == buf.len() {
-                            break;
-                        }
-
-                        let msg = msg_entry.to_string();
-
-                        if offset >= msg.len() as u64 {
-                            offset -= msg.len() as u64;
-                        } else {
-                            let read_size =
-                                core::cmp::min(buf.len() - buf_off, msg.len() - offset as usize);
-                            buf[buf_off..buf_off + read_size].copy_from_slice(
-                                &msg.as_bytes()[offset as usize..offset as usize + read_size],
-                            );
-                            buf_off += read_size;
-                            offset = 0;
-                        }
+            "kmsg" => {
+                let mut buf_off = 0;
+                let kmsg = KMSG.lock();
+                for msg_entry in kmsg.get_messages() {
+                    if buf_off == buf.len() {
+                        break;
                     }
 
-                    Ok(buf_off as u64)
-                }
-                "random" | "urandom" => {
-                    unsafe {
-                        (*(&raw mut GLOBAL_RNG)).assume_init_mut().gen_bytes(buf);
-                    }
-                    Ok(buf.len() as u64)
-                }
-                _ => Err(FsError::PermissionDenied), // unreadable device
-            },
-            None => Err(FsError::NoSuchFile),
-        }
-    }
-    fn write(&mut self, fd: &File, buf: &[u8], _offset: u64) -> Result<u64, FsError> {
-        match self.fds.get(&fd.fd) {
-            Some(file_name) => match &file_name[..] {
-                "null" => Ok(buf.len() as u64),
-                _ => {
-                    if let Some((_major, minor)) = self.devs.get(&file_name[..]) {
-                        unsafe {
-                            lock_uinit!(DEVICE_MGR).char_devs[*minor]
-                                .print_str(&String::from_utf8_lossy(buf));
-                        }
-                        Ok(buf.len() as u64)
+                    let msg = msg_entry.to_string();
+
+                    if offset >= msg.len() as u64 {
+                        offset -= msg.len() as u64;
                     } else {
-                        Err(FsError::PermissionDenied) // unwritable device
+                        let read_size =
+                            core::cmp::min(buf.len() - buf_off, msg.len() - offset as usize);
+                        buf[buf_off..buf_off + read_size].copy_from_slice(
+                            &msg.as_bytes()[offset as usize..offset as usize + read_size],
+                        );
+                        buf_off += read_size;
+                        offset = 0;
                     }
                 }
-            },
-            None => Err(FsError::NoSuchFile),
+
+                Ok(buf_off as u64)
+            }
+            "random" | "urandom" => {
+                unsafe {
+                    (*(&raw mut GLOBAL_RNG)).assume_init_mut().gen_bytes(buf);
+                }
+                Ok(buf.len() as u64)
+            }
+            _ => Err(FsError::PermissionDenied), // unreadable device
+        }
+    }
+    fn write(&mut self, inode: u64, buf: &[u8], _offset: u64) -> Result<u64, FsError> {
+        let dev_name = self.inodes.get(&inode).ok_or(FsError::NoSuchFile)?;
+        match dev_name.as_str() {
+            "null" => Ok(buf.len() as u64),
+            _ => {
+                if let Some((_major, minor)) = self.devs.get(dev_name.as_str()) {
+                    unsafe {
+                        lock_uinit!(DEVICE_MGR).char_devs[*minor]
+                            .print_str(&String::from_utf8_lossy(buf));
+                    }
+                    Ok(buf.len() as u64)
+                } else {
+                    Err(FsError::PermissionDenied) // unwritable device
+                }
+            }
         }
     }
     fn remove(&mut self, _path: &Path) -> Result<(), FsError> {
@@ -128,12 +125,8 @@ impl FileSystem for DevFS {
     fn rename(&mut self, _src: &Path, _dst: &Path) -> Result<(), FsError> {
         Err(FsError::NotSupported)
     }
-    fn close(&mut self, fd: &File) -> Result<(), FsError> {
-        self.fds.remove(&fd.fd);
-        Ok(())
-    }
     fn list_dir(&mut self) -> Result<Vec<String>, FsError> {
-        Ok(DEVFS_FILES.map(String::from).to_vec())
+        Ok(self.devs.keys().map(String::from).collect())
     }
     fn mknod(
         &mut self,
@@ -147,7 +140,7 @@ impl FileSystem for DevFS {
             .first()
             .copied()
             .ok_or(FsError::NoSuchFile)?;
-        self.devs.insert(dev.to_string(), id);
+        self.add_device(dev, id);
         Ok(())
     }
 }
@@ -158,9 +151,11 @@ impl DevFS {
         S: Into<String>,
     {
         let name = name.into();
-        if !DEVFS_FILES.contains(&name.as_str()) {
+        if self.devs.contains_key(&name) {
             return;
         }
+        let inode = *self.inodes.keys().max().unwrap_or(&0);
+        self.inodes.insert(inode, name.to_string());
         self.devs.insert(name, id);
     }
 }

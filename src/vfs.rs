@@ -38,9 +38,15 @@ pub enum FsError {
 
 #[derive(Debug)]
 pub struct VfsFile {
-    pub fd: File,
-    pub offset: u64,
-    pub fs_id: usize,
+    inode: u64,
+    offset: u64,
+    fs_id: usize,
+}
+
+impl VfsFile {
+    pub fn lseek(&mut self, position: u64) {
+        self.offset = position;
+    }
 }
 
 struct FsInfo {
@@ -88,12 +94,12 @@ impl VirtualFileSystem {
             .ok_or(VfsError::NotMounted)?;
 
         let path_in_fs = path.to_owned().strip_prefix(&fs_info.mount_point).unwrap();
-        let fd = fs.open(&path_in_fs).map_err(VfsError::FsError)?;
+        let inode = fs.open(&path_in_fs).map_err(VfsError::FsError)?;
 
         fs_info.opened_files += 1;
 
         Ok(VfsFile {
-            fd,
+            inode,
             offset: 0,
             fs_id,
         })
@@ -117,18 +123,22 @@ impl VirtualFileSystem {
     where
         P: AsRef<Path>,
     {
-        if let Some((fs_id, fs_info)) = self.fs_info.iter().find_map(|(fs_id, fs_info)| {
-            (fs_info.mount_point.as_ref() == mount_point.as_ref()).then_some((*fs_id, fs_info))
-        }) {
-            if fs_info.opened_files == 0 {
-                self.mounted_fs.remove(&fs_id);
-                self.fs_info.remove(&fs_id);
-                return Ok(());
-            } else {
-                return Err(VfsError::FsBusy);
-            }
+        let (fs_id, fs_info) = self
+            .fs_info
+            .iter()
+            .find_map(|(fs_id, fs_info)| {
+                (fs_info.mount_point.as_ref() == mount_point.as_ref()).then_some((*fs_id, fs_info))
+            })
+            .ok_or(VfsError::NotMounted)?;
+
+        if fs_info.opened_files == 0 {
+            self.mounted_fs.remove(&fs_id);
+            self.fs_info.remove(&fs_id);
+
+            Ok(())
+        } else {
+            Err(VfsError::FsBusy)
         }
-        Err(VfsError::NotMounted)
     }
     pub fn get_fs_mut<P>(&mut self, mount_point: P) -> Option<&mut Box<dyn FileSystem>>
     where
@@ -143,27 +153,20 @@ impl VirtualFileSystem {
         }
     }
     pub fn read(&mut self, fd: &mut VfsFile, buf: &mut [u8]) -> Result<u64, FsError> {
-        let size = self
-            .mounted_fs
-            .get_mut(&fd.fs_id)
-            .unwrap()
-            .read(&fd.fd, buf, fd.offset)?;
+        let fs = self.mounted_fs.get_mut(&fd.fs_id).unwrap();
+        let size = fs.read(fd.inode, buf, fd.offset)?;
 
         fd.offset += size;
         Ok(size)
     }
     pub fn write(&mut self, fd: &mut VfsFile, buf: &[u8]) -> Result<u64, FsError> {
-        let size = self
-            .mounted_fs
-            .get_mut(&fd.fs_id)
-            .unwrap()
-            .write(&fd.fd, buf, fd.offset)?;
+        let fs = self.mounted_fs.get_mut(&fd.fs_id).unwrap();
+        let size = fs.write(fd.inode, buf, fd.offset)?;
 
         fd.offset += size;
         Ok(size)
     }
-    pub fn close(&mut self, fd: &VfsFile) -> Result<(), FsError> {
-        self.mounted_fs.get_mut(&fd.fs_id).unwrap().close(&fd.fd)?;
+    pub fn close(&mut self, fd: VfsFile) -> Result<(), FsError> {
         self.fs_info.get_mut(&fd.fs_id).unwrap().opened_files -= 1;
         Ok(())
     }
@@ -178,20 +181,13 @@ pub enum FileType {
     SymbolLink,
 }
 
-#[derive(Debug)]
-pub struct File {
-    pub fd: u64,
-    pub r#type: FileType,
-}
-
 pub trait FileSystem {
-    fn create(&mut self, path: &Path) -> Result<File, FsError>;
-    fn open(&mut self, path: &Path) -> Result<File, FsError>;
-    fn write(&mut self, fd: &File, buf: &[u8], offset: u64) -> Result<u64, FsError>;
-    fn read(&mut self, fd: &File, buf: &mut [u8], offset: u64) -> Result<u64, FsError>;
+    fn create(&mut self, path: &Path) -> Result<u64, FsError>;
+    fn open(&mut self, path: &Path) -> Result<u64, FsError>;
+    fn write(&mut self, inode: u64, buf: &[u8], offset: u64) -> Result<u64, FsError>;
+    fn read(&mut self, inode: u64, buf: &mut [u8], offset: u64) -> Result<u64, FsError>;
     fn remove(&mut self, path: &Path) -> Result<(), FsError>;
     fn rename(&mut self, src: &Path, dst: &Path) -> Result<(), FsError>;
-    fn close(&mut self, fd: &File) -> Result<(), FsError>;
     fn list_dir(&mut self) -> Result<Vec<String>, FsError>;
     fn mknod(
         &mut self,

@@ -105,7 +105,7 @@ pub fn syscall_write(current_task: &mut Task, fd: u64, buf: &[u8]) -> isize {
 
 pub fn syscall_lseek(current_task: &mut Task, fd: u64, position: u64) -> isize {
     if let Some(fd) = current_task.fds.get_mut(fd as usize) {
-        fd.offset = position;
+        fd.lseek(position);
         SYSCALL_RET_OK
     } else {
         SYSCALL_RET_ERR
@@ -115,7 +115,7 @@ pub fn syscall_lseek(current_task: &mut Task, fd: u64, position: u64) -> isize {
 pub fn syscall_close(current_task: &mut Task, fd: u64) -> isize {
     let mut vfs_guard = ROOT_VFS.lock();
     let vfs = unsafe { vfs_guard.assume_init_mut() };
-    if let Some(fd) = current_task.fds.get(fd as usize)
+    if let Some(fd) = current_task.fds.remove(fd as usize)
         && let Ok(_) = vfs.close(fd)
     {
         SYSCALL_RET_OK
