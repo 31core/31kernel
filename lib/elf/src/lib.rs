@@ -20,22 +20,39 @@ macro_rules! int {
     ($type:ident, $bytes:ident, $offset:expr, $endian:expr) => {{
         let size = core::mem::size_of::<$type>();
         if $endian == 1 {
-            $type::from_le_bytes($bytes[$offset..$offset + size].try_into().unwrap())
+            $type::from_le_bytes(
+                $bytes
+                    .get($offset..$offset + size)
+                    .ok_or($crate::ElfError::OutOfBounds)?
+                    .try_into()
+                    .unwrap(),
+            )
         } else {
-            $type::from_be_bytes($bytes[$offset..$offset + size].try_into().unwrap())
+            $type::from_be_bytes(
+                $bytes
+                    .get($offset..$offset + size)
+                    .ok_or($crate::ElfError::OutOfBounds)?
+                    .try_into()
+                    .unwrap(),
+            )
         }
     }};
 }
 
-#[derive(Debug)]
+fn at(bytes: &[u8], index: usize) -> Result<u8, ElfError> {
+    Ok(*bytes.get(index).ok_or(ElfError::OutOfBounds)?)
+}
+
+#[derive(Debug, PartialEq)]
 pub enum ElfError {
     InvalidHeader,
     InvalidAbi(u8),
     InvalidType(u16),
     InvalidArchitecture(u16),
+    OutOfBounds,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum ElfAbi {
     SystemV,
     NetBSD,
@@ -45,7 +62,7 @@ pub enum ElfAbi {
     OpenBSD,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum ElfType {
     None,
     Rel,
@@ -53,7 +70,7 @@ pub enum ElfType {
     Dyn,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum ElfMachine {
     NoSpec,
     X86,
@@ -63,7 +80,7 @@ pub enum ElfMachine {
     Riscv,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Elf {
     pub e_abi: ElfAbi,
     pub e_machine: ElfMachine,
@@ -74,14 +91,14 @@ pub struct Elf {
 
 impl Elf {
     pub fn parse(bytes: &[u8]) -> Result<Self, ElfError> {
-        if !bytes.starts_with(ELF_HEADER) {
-            return Err(ElfError::InvalidHeader);
-        }
+        bytes
+            .starts_with(ELF_HEADER)
+            .ok_or(ElfError::InvalidHeader)?;
 
-        let class = bytes[4];
-        let endian = bytes[5];
+        let class = at(bytes, 4)?;
+        let endian = at(bytes, 5)?;
 
-        let e_abi = match bytes[7] {
+        let e_abi = match at(bytes, 7)? {
             0x00 => ElfAbi::SystemV,
             0x02 => ElfAbi::NetBSD,
             0x03 => ElfAbi::Linux,
@@ -135,8 +152,11 @@ impl Elf {
             } else {
                 (sec * PH_SIZE_64, (sec + 1) * PH_SIZE_64)
             };
-            let section =
-                Program::parse(&bytes[e_phoff + sh_start..e_phoff + sh_end], class, endian);
+
+            let section_bytes = bytes
+                .get(e_phoff + sh_start..e_phoff + sh_end)
+                .ok_or(ElfError::OutOfBounds)?;
+            let section = Program::parse(section_bytes, class, endian)?;
             sections.push(section);
         }
 

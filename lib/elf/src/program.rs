@@ -5,7 +5,7 @@ const FLAGS_X: usize = 0x01;
 const FLAGS_W: usize = 0x02;
 const FLAGS_R: usize = 0x04;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Type {
     Null,
     Load,
@@ -21,7 +21,7 @@ pub enum Flags {
     Read,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Program {
     pub p_type: Type,
     pub p_flags: Vec<Flags>,
@@ -33,7 +33,7 @@ pub struct Program {
 }
 
 impl Program {
-    pub fn parse(bytes: &[u8], class: u8, endian: u8) -> Self {
+    pub fn parse(bytes: &[u8], class: u8, endian: u8) -> Result<Self, crate::ElfError> {
         let p_type = match int!(u32, bytes, 0, endian) {
             0x00 => Type::Null,
             0x01 => Type::Load,
@@ -90,7 +90,7 @@ impl Program {
             int!(u64, bytes, 40, endian) as usize
         };
 
-        Self {
+        Ok(Self {
             p_type,
             p_flags,
             p_offset,
@@ -98,6 +98,6 @@ impl Program {
             p_addr,
             p_filesz,
             p_memsz,
-        }
+        })
     }
 }

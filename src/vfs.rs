@@ -24,6 +24,7 @@ pub fn vfs_init() {
 #[derive(Debug)]
 pub enum VfsError {
     NotMounted,
+    FsBusy,
     FsError(FsError),
 }
 
@@ -42,11 +43,16 @@ pub struct VfsFile {
     pub fs_id: usize,
 }
 
+struct FsInfo {
+    mount_point: PathBuf,
+    opened_files: usize,
+}
+
 #[derive(Default)]
 pub struct VirtualFileSystem {
     max_id: usize,
-    pub mount_points: BTreeMap<usize, PathBuf>,
-    pub mounted_fs: BTreeMap<usize, Box<dyn FileSystem>>,
+    fs_info: BTreeMap<usize, FsInfo>,
+    mounted_fs: BTreeMap<usize, Box<dyn FileSystem>>,
 }
 
 unsafe impl Send for VirtualFileSystem {}
@@ -59,101 +65,107 @@ impl VirtualFileSystem {
         let path = path.as_ref();
         debug_assert!(path.is_absolute());
 
-        let mut found_fs = None; // (fs_id, mount_point)
+        let mut found_fs: Option<(usize, &mut FsInfo)> = None; // (fs_id, fs_info)
 
-        for (fs_id, mpoint) in self.mount_points.iter() {
-            if path.starts_with(mpoint) {
-                /* `mpoint.starts_with(mp)` means len(mpoint) > len(mp), that this mount point is
-                longer than currently found mount point */
-                if found_fs.is_some_and(|(_, mp)| mpoint.starts_with(mp)) || found_fs.is_none() {
-                    found_fs = Some((*fs_id, mpoint));
+        for (fs_id, fs_info) in self.fs_info.iter_mut() {
+            if path.starts_with(&fs_info.mount_point) {
+                /* `fs_info.mount_point.starts_with(info.mount_point)` means len(fs_info.mount_point) > len(info.mount_point),
+                that this mount point is longer than currently found mount point */
+                if found_fs
+                    .as_ref()
+                    .is_some_and(|(_, info)| fs_info.mount_point.starts_with(&info.mount_point))
+                    || found_fs.is_none()
+                {
+                    found_fs = Some((*fs_id, fs_info));
                 }
             }
         }
 
-        let (found_fs_id, prefix) = found_fs.ok_or(VfsError::NotMounted)?;
+        let (fs_id, fs_info) = found_fs.ok_or(VfsError::NotMounted)?;
         let fs = self
             .mounted_fs
-            .get_mut(&found_fs_id)
+            .get_mut(&fs_id)
             .ok_or(VfsError::NotMounted)?;
-        match fs.open(&path.to_owned().strip_prefix(prefix).unwrap()) {
-            Ok(fd) => Ok(VfsFile {
-                fd,
-                offset: 0,
-                fs_id: found_fs_id,
-            }),
-            Err(err) => Err(VfsError::FsError(err)),
-        }
+
+        let path_in_fs = path.to_owned().strip_prefix(&fs_info.mount_point).unwrap();
+        let fd = fs.open(&path_in_fs).map_err(VfsError::FsError)?;
+
+        fs_info.opened_files += 1;
+
+        Ok(VfsFile {
+            fd,
+            offset: 0,
+            fs_id,
+        })
     }
     pub fn mount<P>(&mut self, fs: Box<dyn FileSystem>, mount_point: P)
     where
         P: AsRef<Path>,
     {
-        let mount_point = mount_point.as_ref();
+        let mount_point = mount_point.as_ref().to_owned();
         debug_assert!(mount_point.is_absolute());
 
         self.mounted_fs.insert(self.max_id, fs);
-        self.mount_points
-            .insert(self.max_id, mount_point.to_owned());
+        let fs_info = FsInfo {
+            mount_point,
+            opened_files: 0,
+        };
+        self.fs_info.insert(self.max_id, fs_info);
         self.max_id += 1;
     }
-    pub fn umount<P>(&mut self, mount_point: P)
+    pub fn umount<P>(&mut self, mount_point: P) -> Result<(), VfsError>
     where
         P: AsRef<Path>,
     {
-        if let Some(fs_id) = self
-            .mount_points
-            .iter()
-            .find_map(|(fs_id, mpoint)| (mpoint.as_ref() == mount_point.as_ref()).then_some(*fs_id))
-        {
-            self.mounted_fs.remove(&fs_id);
-            self.mount_points.remove(&fs_id);
+        if let Some((fs_id, fs_info)) = self.fs_info.iter().find_map(|(fs_id, fs_info)| {
+            (fs_info.mount_point.as_ref() == mount_point.as_ref()).then_some((*fs_id, fs_info))
+        }) {
+            if fs_info.opened_files == 0 {
+                self.mounted_fs.remove(&fs_id);
+                self.fs_info.remove(&fs_id);
+                return Ok(());
+            } else {
+                return Err(VfsError::FsBusy);
+            }
         }
+        Err(VfsError::NotMounted)
     }
     pub fn get_fs_mut<P>(&mut self, mount_point: P) -> Option<&mut Box<dyn FileSystem>>
     where
         P: AsRef<Path>,
     {
-        if let Some(fs_id) = self
-            .mount_points
-            .iter()
-            .find_map(|(fs_id, mpoint)| (mount_point.as_ref() == mpoint.as_ref()).then_some(*fs_id))
-        {
+        if let Some(fs_id) = self.fs_info.iter().find_map(|(fs_id, fs_info)| {
+            (fs_info.mount_point.as_ref() == mount_point.as_ref()).then_some(*fs_id)
+        }) {
             self.mounted_fs.get_mut(&fs_id)
         } else {
             None
         }
     }
     pub fn read(&mut self, fd: &mut VfsFile, buf: &mut [u8]) -> Result<u64, FsError> {
-        match self
+        let size = self
             .mounted_fs
             .get_mut(&fd.fs_id)
             .unwrap()
-            .read(&fd.fd, buf, fd.offset)
-        {
-            Ok(size) => {
-                fd.offset += size;
-                Ok(size)
-            }
-            Err(err) => Err(err),
-        }
+            .read(&fd.fd, buf, fd.offset)?;
+
+        fd.offset += size;
+        Ok(size)
     }
     pub fn write(&mut self, fd: &mut VfsFile, buf: &[u8]) -> Result<u64, FsError> {
-        match self
+        let size = self
             .mounted_fs
             .get_mut(&fd.fs_id)
             .unwrap()
-            .write(&fd.fd, buf, fd.offset)
-        {
-            Ok(size) => {
-                fd.offset += size;
-                Ok(size)
-            }
-            Err(err) => Err(err),
-        }
+            .write(&fd.fd, buf, fd.offset)?;
+
+        fd.offset += size;
+        Ok(size)
     }
     pub fn close(&mut self, fd: &VfsFile) -> Result<(), FsError> {
-        self.mounted_fs.get_mut(&fd.fs_id).unwrap().close(&fd.fd)
+        self.mounted_fs.get_mut(&fd.fs_id).unwrap().close(&fd.fd)?;
+        self.fs_info.get_mut(&fd.fs_id).unwrap().opened_files -= 1;
+        Ok(())
     }
 }
 
