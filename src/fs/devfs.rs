@@ -8,7 +8,7 @@ use crate::{
     lock_uinit,
     path::Path,
     rand::{GLOBAL_RNG, RandomGenerator},
-    vfs::{FileSystem, FileType, FsError},
+    vfs::{FileStat, FileSystem, FileType, FsError},
 };
 use alloc::{
     collections::BTreeMap,
@@ -19,24 +19,43 @@ use core::result::Result;
 
 pub const CHAR_DEV_MAJOR: usize = 1;
 
-pub struct DevFS {
-    pub inodes: BTreeMap<u64, String>,
-    /** Name => (Major, Minor) */
-    pub devs: BTreeMap<String, (usize, usize)>,
+enum DeviceType {
+    Char,
+    Block,
+}
+
+struct DeviceFile {
+    name: String,
+    dev_type: DeviceType,
+    id: (usize, usize),
 }
 
 const DEVFS_FILES: [&str; 5] = ["zero", "null", "kmsg", "random", "urandom"];
 
+pub struct DevFS {
+    device_files: BTreeMap<u64, DeviceFile>,
+}
+
+impl DevFS {
+    fn get_dev_by_inode(&self, inode: u64) -> Result<&DeviceFile, FsError> {
+        self.device_files.get(&inode).ok_or(FsError::NoSuchFile)
+    }
+}
+
 impl Default for DevFS {
     fn default() -> Self {
-        let mut inodes = BTreeMap::new();
-        let mut devs = BTreeMap::new();
+        let mut device_files = BTreeMap::new();
+
         for (i, file_name) in DEVFS_FILES.iter().enumerate() {
-            inodes.insert(i as u64, file_name.to_string());
-            devs.insert(file_name.to_string(), (1, i));
+            let dev_file = DeviceFile {
+                name: file_name.to_string(),
+                dev_type: DeviceType::Char,
+                id: (CHAR_DEV_MAJOR, i),
+            };
+            device_files.insert(i as u64, dev_file);
         }
 
-        Self { inodes, devs }
+        Self { device_files }
     }
 }
 
@@ -52,16 +71,16 @@ impl FileSystem for DevFS {
         let dev = path.file_name().ok_or(FsError::NoSuchFile)?;
 
         let inode = self
-            .inodes
+            .device_files
             .iter()
-            .find_map(|(inode, file_name)| (file_name.as_str() == dev).then_some(*inode))
+            .find_map(|(inode, file_name)| (file_name.name.as_str() == dev).then_some(*inode))
             .ok_or(FsError::NoSuchFile)?;
 
         Ok(inode)
     }
     fn read(&mut self, inode: u64, buf: &mut [u8], mut offset: u64) -> Result<u64, FsError> {
-        let dev_name = self.inodes.get(&inode).ok_or(FsError::NoSuchFile)?;
-        match dev_name.as_str() {
+        let dev_file = self.get_dev_by_inode(inode)?;
+        match dev_file.name.as_str() {
             "zero" => {
                 buf.fill(0);
 
@@ -102,19 +121,16 @@ impl FileSystem for DevFS {
         }
     }
     fn write(&mut self, inode: u64, buf: &[u8], _offset: u64) -> Result<u64, FsError> {
-        let dev_name = self.inodes.get(&inode).ok_or(FsError::NoSuchFile)?;
-        match dev_name.as_str() {
+        let dev_file = self.get_dev_by_inode(inode)?;
+        let (_major, minor) = dev_file.id;
+        match dev_file.name.as_str() {
             "null" => Ok(buf.len() as u64),
             _ => {
-                if let Some((_major, minor)) = self.devs.get(dev_name.as_str()) {
-                    unsafe {
-                        lock_uinit!(DEVICE_MGR).char_devs[*minor]
-                            .print_str(&String::from_utf8_lossy(buf));
-                    }
-                    Ok(buf.len() as u64)
-                } else {
-                    Err(FsError::PermissionDenied) // unwritable device
+                unsafe {
+                    lock_uinit!(DEVICE_MGR).char_devs[minor]
+                        .print_str(&String::from_utf8_lossy(buf));
                 }
+                Ok(buf.len() as u64)
             }
         }
     }
@@ -125,10 +141,36 @@ impl FileSystem for DevFS {
         Err(FsError::NotSupported)
     }
     fn list_dir(&mut self, _path: &Path) -> Result<Vec<String>, FsError> {
-        Ok(self.devs.keys().map(String::from).collect())
+        Ok(self
+            .device_files
+            .values()
+            .map(|dev| dev.name.clone())
+            .collect())
     }
     fn mkdir(&mut self, _path: &Path) -> Result<u64, FsError> {
         Err(FsError::NotSupported)
+    }
+    fn truncate(&mut self, _inode: u64, _new_size: u64) -> Result<(), FsError> {
+        Err(FsError::NotSupported)
+    }
+    fn stat(&self, inode: u64) -> Result<FileStat, FsError> {
+        let dev_file = self.get_dev_by_inode(inode)?;
+
+        let file_type = match dev_file.dev_type {
+            DeviceType::Char => FileType::CharDev,
+            DeviceType::Block => FileType::BlockDev,
+        };
+        let file_stat = FileStat {
+            size: 0,
+            file_type,
+            uid: 0,
+            gid: 0,
+            acl: 0,
+            atime: 0,
+            mtime: 0,
+            ctime: 0,
+        };
+        Ok(file_stat)
     }
     fn mknod(
         &mut self,
@@ -153,11 +195,20 @@ impl DevFS {
         S: Into<String>,
     {
         let name = name.into();
-        if self.devs.contains_key(&name) {
+        if self
+            .device_files
+            .values()
+            .find(|dev| dev.name == name)
+            .is_some()
+        {
             return;
         }
-        let inode = *self.inodes.keys().max().unwrap_or(&0);
-        self.inodes.insert(inode, name.to_string());
-        self.devs.insert(name, id);
+        let inode = *self.device_files.keys().max().unwrap_or(&0);
+        let dev_file = DeviceFile {
+            name: name.to_string(),
+            dev_type: DeviceType::Char,
+            id,
+        };
+        self.device_files.insert(inode, dev_file);
     }
 }

@@ -59,25 +59,19 @@ impl VfsFile {
 struct FsInfo {
     mount_point: PathBuf,
     opened_files: usize,
+    fs_instance: Box<dyn FileSystem>,
 }
 
 #[derive(Default)]
 pub struct VirtualFileSystem {
     max_id: usize,
     fs_info: BTreeMap<usize, FsInfo>,
-    mounted_fs: BTreeMap<usize, Box<dyn FileSystem>>,
 }
 
 unsafe impl Send for VirtualFileSystem {}
 
 impl VirtualFileSystem {
-    pub fn open<P>(&mut self, path: P) -> Result<VfsFile, VfsError>
-    where
-        P: AsRef<Path>,
-    {
-        let path = path.as_ref();
-        debug_assert!(path.is_absolute());
-
+    fn find_mount_point(&mut self, path: &Path) -> Option<(usize, &mut FsInfo)> {
         let mut found_fs: Option<(usize, &mut FsInfo)> = None; // (fs_id, fs_info)
 
         for (fs_id, fs_info) in self.fs_info.iter_mut() {
@@ -94,15 +88,26 @@ impl VirtualFileSystem {
             }
         }
 
+        found_fs
+    }
+}
+
+impl VirtualFileSystem {
+    pub fn open<P>(&mut self, path: P) -> Result<VfsFile, VfsError>
+    where
+        P: AsRef<Path>,
+    {
+        let path = path.as_ref();
+        debug_assert!(path.is_absolute());
+
+        let found_fs = self.find_mount_point(path);
         let (fs_id, fs_info) = found_fs.ok_or(VfsError::NotMounted)?;
-        let fs = self
-            .mounted_fs
-            .get_mut(&fs_id)
-            .ok_or(VfsError::NotMounted)?;
 
         let path_in_fs = path.strip_prefix(&fs_info.mount_point).unwrap();
-        let inode = fs.open(path_in_fs).map_err(VfsError::FsError)?;
-
+        let inode = fs_info
+            .fs_instance
+            .open(path_in_fs)
+            .map_err(VfsError::FsError)?;
         fs_info.opened_files += 1;
 
         Ok(VfsFile {
@@ -118,10 +123,10 @@ impl VirtualFileSystem {
         let mount_point = mount_point.as_ref().to_owned();
         debug_assert!(mount_point.is_absolute());
 
-        self.mounted_fs.insert(self.max_id, fs);
         let fs_info = FsInfo {
             mount_point,
             opened_files: 0,
+            fs_instance: fs,
         };
         self.fs_info.insert(self.max_id, fs_info);
         self.max_id += 1;
@@ -139,7 +144,6 @@ impl VirtualFileSystem {
             .ok_or(VfsError::NotMounted)?;
 
         if fs_info.opened_files == 0 {
-            self.mounted_fs.remove(&fs_id);
             self.fs_info.remove(&fs_id);
 
             Ok(())
@@ -154,21 +158,23 @@ impl VirtualFileSystem {
         if let Some(fs_id) = self.fs_info.iter().find_map(|(fs_id, fs_info)| {
             (fs_info.mount_point.as_ref() == mount_point.as_ref()).then_some(*fs_id)
         }) {
-            self.mounted_fs.get_mut(&fs_id)
+            self.fs_info
+                .get_mut(&fs_id)
+                .map(|info| &mut info.fs_instance)
         } else {
             None
         }
     }
     pub fn read(&mut self, fd: &mut VfsFile, buf: &mut [u8]) -> Result<u64, FsError> {
-        let fs = self.mounted_fs.get_mut(&fd.fs_id).unwrap();
-        let size = fs.read(fd.inode, buf, fd.offset)?;
+        let fs_info = self.fs_info.get_mut(&fd.fs_id).unwrap();
+        let size = fs_info.fs_instance.read(fd.inode, buf, fd.offset)?;
 
         fd.offset += size;
         Ok(size)
     }
     pub fn write(&mut self, fd: &mut VfsFile, buf: &[u8]) -> Result<u64, FsError> {
-        let fs = self.mounted_fs.get_mut(&fd.fs_id).unwrap();
-        let size = fs.write(fd.inode, buf, fd.offset)?;
+        let fs_info = self.fs_info.get_mut(&fd.fs_id).unwrap();
+        let size = fs_info.fs_instance.write(fd.inode, buf, fd.offset)?;
 
         fd.offset += size;
         Ok(size)
@@ -177,6 +183,33 @@ impl VirtualFileSystem {
         self.fs_info.get_mut(&fd.fs_id).unwrap().opened_files -= 1;
         Ok(())
     }
+    pub fn mkdir(&mut self, path: &Path) -> Result<(), VfsError> {
+        let (fs_id, _fs_info) = self.find_mount_point(path).ok_or(VfsError::NotMounted)?;
+        let fs_info = self.fs_info.get_mut(&fs_id).unwrap();
+        let path_in_fs = path.strip_prefix(&fs_info.mount_point).unwrap();
+        fs_info
+            .fs_instance
+            .mkdir(path_in_fs)
+            .map_err(VfsError::FsError)?;
+        Ok(())
+    }
+}
+
+pub struct FileStat {
+    /** For regular files, it's file size in bytes, for symbol link it's the string length of the target path,
+     * for directories, char devices, block devices, etc., it may be equal to `0`. */
+    pub size: u64,
+    pub file_type: FileType,
+    pub uid: u16,
+    pub gid: u16,
+    /** POSIX acl, aka 9 bits for owner rwx, group rwx, other rwx. */
+    pub acl: u16,
+    /** Access time in nano second. */
+    pub atime: u64,
+    /** Modify time in nano second. */
+    pub mtime: u64,
+    /** Create time in nano second. */
+    pub ctime: u64,
 }
 
 #[derive(Debug)]
@@ -204,6 +237,8 @@ pub trait FileSystem {
     /** Creates a directory, and returns the inode number if success. */
     fn mkdir(&mut self, path: &Path) -> Result<u64, FsError>;
     fn list_dir(&mut self, path: &Path) -> Result<Vec<String>, FsError>;
+    fn stat(&self, inode: u64) -> Result<FileStat, FsError>;
+    fn truncate(&mut self, inode: u64, new_size: u64) -> Result<(), FsError>;
     fn mknod(
         &mut self,
         _path: &Path,

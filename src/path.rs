@@ -60,8 +60,11 @@ impl Path {
 
 impl PartialEq for Path {
     fn eq(&self, other: &Self) -> bool {
-        let mut other_iter = other.iter();
+        if self.is_absolute() != other.is_absolute() {
+            return false;
+        }
 
+        let mut other_iter = other.iter();
         for a in self.iter() {
             if other_iter.next() != Some(a) {
                 return false;

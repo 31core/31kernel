@@ -2,7 +2,7 @@
 
 use crate::{
     path::Path,
-    vfs::{FileSystem, FsError},
+    vfs::{FileStat, FileSystem, FileType, FsError},
 };
 use alloc::{
     collections::BTreeMap,
@@ -27,6 +27,7 @@ impl TmpFsFile {
     }
 }
 
+#[derive(Default)]
 struct TmpFsDir {
     name: String,
     children: Vec<TmpFsDir>,
@@ -74,6 +75,7 @@ impl TmpFsDir {
     }
 }
 
+#[derive(Default)]
 pub struct TmpFS {
     root: TmpFsDir,
     inodes: BTreeMap<u64, TmpFsFile>,
@@ -237,5 +239,25 @@ impl FileSystem for TmpFS {
         let parent_dir = self.root.get_parent_dir(path)?;
         parent_dir.children.push(TmpFsDir::new(dir_name));
         Ok(0)
+    }
+    fn truncate(&mut self, inode: u64, new_size: u64) -> Result<(), FsError> {
+        let file = self.inodes.get_mut(&inode).ok_or(FsError::NoSuchFile)?;
+        file.data.resize(new_size as usize, 0);
+        Ok(())
+    }
+    fn stat(&self, inode: u64) -> Result<FileStat, FsError> {
+        let file = self.inodes.get(&inode).ok_or(FsError::NoSuchFile)?;
+
+        let stat = FileStat {
+            size: file.data.len() as u64,
+            file_type: FileType::RegularFile,
+            uid: 0,
+            gid: 0,
+            acl: 0,
+            atime: 0,
+            mtime: 0,
+            ctime: 0,
+        };
+        Ok(stat)
     }
 }
