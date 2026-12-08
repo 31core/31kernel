@@ -5,8 +5,8 @@
 
 mod address;
 mod arch;
-mod devfs;
 mod device;
+mod fs;
 mod global;
 mod kmsg;
 mod lang_items;
@@ -85,11 +85,11 @@ fn soc_init(dtb: &DeviceTree) {
 fn setup_console(dtb: &DeviceTree) {
     fn setup_by_serial0_node(serial0_node: &Node) {
         use alloc::boxed::Box;
-        use devfs::CHAR_DEV_MAJOR;
         use device::{
             DEVICE_MGR,
             uart::{ns16550::NS16550, pl011::PL011},
         };
+        use fs::devfs::CHAR_DEV_MAJOR;
         use path::Path;
         use vfs::{FileType, ROOT_VFS};
 

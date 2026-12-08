@@ -35,6 +35,27 @@ impl Path {
     pub fn file_name(&self) -> Option<&str> {
         self.iter().last()
     }
+    pub fn parent(&self) -> Option<&Self> {
+        let full_path = self.inner.trim_end_matches("/");
+        let file_name = self.file_name()?;
+
+        let parent_len = full_path.len() - file_name.len();
+        if parent_len > 0 {
+            Some(Self::new(&self.inner[..parent_len]))
+        } else {
+            None
+        }
+    }
+    pub fn strip_prefix<P>(&self, prefix: P) -> Result<&Self, ()>
+    where
+        P: AsRef<Path>,
+    {
+        if self.starts_with(&prefix) {
+            Ok(Self::new(&self.inner[prefix.as_ref().inner.len()..]))
+        } else {
+            Err(())
+        }
+    }
 }
 
 impl PartialEq for Path {
@@ -121,18 +142,6 @@ impl PathBuf {
     pub fn new(path: &str) -> Self {
         Self {
             inner: path.to_string(),
-        }
-    }
-    pub fn strip_prefix<P>(&self, prefix: P) -> Result<Self, ()>
-    where
-        P: AsRef<Path>,
-    {
-        if self.starts_with(&prefix) {
-            Ok(Self {
-                inner: self.inner[prefix.as_ref().inner.len()..].to_string(),
-            })
-        } else {
-            Err(())
         }
     }
 }

@@ -1,7 +1,7 @@
 /*! Virtual File System */
 
 use crate::{
-    devfs::DevFS,
+    fs::devfs::DevFS,
     global::GlobalUninit,
     path::{Path, PathBuf},
 };
@@ -30,9 +30,16 @@ pub enum VfsError {
 
 #[derive(Debug)]
 pub enum FsError {
+    /** A attempt was made to create a file or directory if it exists. */
+    AlreadyExists,
+    /** A file or directory was not found. */
     NoSuchFile,
+    /** Operation is not supported by the file system. */
     NotSupported,
+    /** No permission to access a file or directory. */
     PermissionDenied,
+    /** Atempting to remove a non-empty directory. */
+    NotEmpty,
     Other,
 }
 
@@ -93,8 +100,8 @@ impl VirtualFileSystem {
             .get_mut(&fs_id)
             .ok_or(VfsError::NotMounted)?;
 
-        let path_in_fs = path.to_owned().strip_prefix(&fs_info.mount_point).unwrap();
-        let inode = fs.open(&path_in_fs).map_err(VfsError::FsError)?;
+        let path_in_fs = path.strip_prefix(&fs_info.mount_point).unwrap();
+        let inode = fs.open(path_in_fs).map_err(VfsError::FsError)?;
 
         fs_info.opened_files += 1;
 
@@ -182,13 +189,21 @@ pub enum FileType {
 }
 
 pub trait FileSystem {
+    /** Creates a regular file, and returns the inode number if success. */
     fn create(&mut self, path: &Path) -> Result<u64, FsError>;
+    /** Opens a regular file, and returns the inode number if success. */
     fn open(&mut self, path: &Path) -> Result<u64, FsError>;
+    /** Wites to file, returns written bytes if success. */
     fn write(&mut self, inode: u64, buf: &[u8], offset: u64) -> Result<u64, FsError>;
+    /** Reads from file, returns read bytes if success. */
     fn read(&mut self, inode: u64, buf: &mut [u8], offset: u64) -> Result<u64, FsError>;
+    /** Removes a file or empty directory. */
     fn remove(&mut self, path: &Path) -> Result<(), FsError>;
+    /** Renames file or directory. */
     fn rename(&mut self, src: &Path, dst: &Path) -> Result<(), FsError>;
-    fn list_dir(&mut self) -> Result<Vec<String>, FsError>;
+    /** Creates a directory, and returns the inode number if success. */
+    fn mkdir(&mut self, path: &Path) -> Result<u64, FsError>;
+    fn list_dir(&mut self, path: &Path) -> Result<Vec<String>, FsError>;
     fn mknod(
         &mut self,
         _path: &Path,

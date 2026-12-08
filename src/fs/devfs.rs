@@ -45,12 +45,11 @@ impl FileSystem for DevFS {
         Err(FsError::NotSupported)
     }
     fn open(&mut self, path: &Path) -> Result<u64, FsError> {
-        let dev = path
-            .iter()
-            .collect::<Vec<&str>>()
-            .first()
-            .copied()
-            .ok_or(FsError::NoSuchFile)?;
+        let parent_path = path.parent().ok_or(FsError::NoSuchFile)?;
+        if parent_path != Path::new("/") {
+            return Err(FsError::NoSuchFile);
+        }
+        let dev = path.file_name().ok_or(FsError::NoSuchFile)?;
 
         let inode = self
             .inodes
@@ -125,8 +124,11 @@ impl FileSystem for DevFS {
     fn rename(&mut self, _src: &Path, _dst: &Path) -> Result<(), FsError> {
         Err(FsError::NotSupported)
     }
-    fn list_dir(&mut self) -> Result<Vec<String>, FsError> {
+    fn list_dir(&mut self, _path: &Path) -> Result<Vec<String>, FsError> {
         Ok(self.devs.keys().map(String::from).collect())
+    }
+    fn mkdir(&mut self, _path: &Path) -> Result<u64, FsError> {
+        Err(FsError::NotSupported)
     }
     fn mknod(
         &mut self,
