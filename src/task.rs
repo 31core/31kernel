@@ -26,18 +26,22 @@ pub static SCHEDULER: GlobalUninit<Scheduler> = Spinlock::new(MaybeUninit::unini
 
 const USER_STACK_PAGES: usize = 16;
 
+type Pid = u32;
+type Uid = u16;
+type Gid = u16;
+
 #[derive(Default)]
 pub struct Scheduler {
-    pub tasks: BTreeMap<usize, Task>,
+    pub tasks: BTreeMap<Pid, Task>,
     /** (vruntime, pid) */
-    pub vruntime: BTreeSet<(usize, usize)>,
-    current_pid: usize,
-    max_pid: usize,
+    pub vruntime: BTreeSet<(usize, Pid)>,
+    current_pid: Pid,
+    max_pid: Pid,
     trap_stack: VirtPage,
 }
 
 impl Scheduler {
-    pub fn create_from_elf(&mut self, elf_bytes: &[u8]) -> Result<usize, ElfError> {
+    pub fn create_from_elf(&mut self, elf_bytes: &[u8]) -> Result<Pid, ElfError> {
         let elf = Elf::parse(elf_bytes)?;
 
         let mut page = PageMapper::new();
@@ -102,6 +106,7 @@ impl Scheduler {
         let pid = self.max_pid;
         let task = Task {
             uid: self.current_task().uid,
+            gid: self.current_task().gid,
             pid,
             ppid: self.current_task().pid,
             page,
@@ -147,7 +152,7 @@ impl Scheduler {
 
         self.current_task()
     }
-    pub fn kill(&mut self, pid: usize) {
+    pub fn kill(&mut self, pid: Pid) {
         self.tasks.remove(&pid);
         self.vruntime.retain(|(_, this_pid)| *this_pid != pid);
         self.schedule();
@@ -165,7 +170,7 @@ impl Scheduler {
         next_task
     }
     /** Fork current task. */
-    pub fn fork(&mut self) -> usize {
+    pub fn fork(&mut self) -> Pid {
         self.max_pid += 1;
         let pid = self.max_pid;
 
@@ -200,6 +205,7 @@ impl Scheduler {
         }
         let child = Task {
             uid: self.current_task().uid,
+            gid: self.current_task().gid,
             pid,
             ppid: self.current_task().pid,
             page,
@@ -241,7 +247,7 @@ impl FdTable {
     }
 }
 
-pub const KERNEL_PID: usize = 0;
+pub const KERNEL_PID: Pid = 0;
 const NICE_DEFAULT: isize = 0;
 const NICE_MAX: isize = 19;
 const NICE_MIN: isize = -20;
@@ -249,9 +255,10 @@ const NICE_MIN: isize = -20;
 type PageAllocInfo = Arc<(usize, PhysPage, usize, Vec<PFlags>)>; // (v_page, p_page, v_pages, flags)
 
 pub struct Task {
-    pub uid: usize,
-    pub pid: usize,
-    pub ppid: usize,
+    pub uid: Uid,
+    pub gid: Gid,
+    pub pid: Pid,
+    pub ppid: Pid,
     pub page: PageMapper,
     pub nice: isize,
     pub context: Context,
@@ -381,6 +388,7 @@ pub fn task_init() {
     let kernel_task = Task {
         page: kernel_page,
         uid: 0,
+        gid: 0,
         pid: KERNEL_PID,
         ppid: 0,
         nice: NICE_DEFAULT,
@@ -411,6 +419,7 @@ pub unsafe fn kernel_fork() {
         let current_task = scheduler.current_task();
         let new_task = Task {
             uid: current_task.uid,
+            gid: current_task.gid,
             pid: scheduler.max_pid + 1,
             page: PageMapper::new(),
             ppid: current_task.pid,

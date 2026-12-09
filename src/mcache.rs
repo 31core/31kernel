@@ -276,14 +276,10 @@ impl CacheManager {
     }
     fn remove_from_free_list(&mut self) {
         if let Some(prev) = &mut self.prev_free {
-            unsafe {
-                prev.as_mut().next_free = self.next_free;
-            }
+            unsafe { prev.as_mut().next_free = self.next_free };
         }
         if let Some(next) = &mut self.next_free {
-            unsafe {
-                next.as_mut().next_free = self.prev_free;
-            }
+            unsafe { next.as_mut().next_free = self.prev_free };
         }
         self.prev_free = None;
         self.next_free = None;
@@ -347,119 +343,115 @@ impl CacheManager {
     ) -> *mut u8 {
         self.try_init_next();
 
-        unsafe {
-            let cache_addr = CachePage::allocate(cell_size, cell_count);
-            let cache = &mut *cache_addr;
-            let ptr = cache.alloc_obj().unwrap();
+        let cache_addr = CachePage::allocate(cell_size, cell_count);
+        let cache = unsafe { &mut *cache_addr };
+        let ptr = cache.alloc_obj().unwrap();
 
-            /* insert current manager to partial free list */
-            if !self.is_global_allocator() && self.partial_counts[idx] == 0 {
-                self.insert_to_partial_free_list(idx);
-            }
-
-            self.add_cache(cache_addr);
-            self.partial_counts[idx] += 1;
-
-            /* delete current manager from free list */
-            if self.is_slots_full() {
-                self.remove_from_free_list();
-            }
-
-            let cell = CacheCell { ptr };
-            cell.write_head(self as *mut Self);
-            cell.object_ptr(padding)
+        /* insert current manager to partial free list */
+        if !self.is_global_allocator() && self.partial_counts[idx] == 0 {
+            self.insert_to_partial_free_list(idx);
         }
+
+        self.add_cache(cache_addr);
+        self.partial_counts[idx] += 1;
+
+        /* delete current manager from free list */
+        if self.is_slots_full() {
+            self.remove_from_free_list();
+        }
+
+        let cell = CacheCell { ptr };
+        unsafe { cell.write_head(self as *mut Self) };
+        cell.object_ptr(padding)
     }
     fn alloc(&mut self, layout: Layout) -> *mut u8 {
-        unsafe {
-            let padding = calc_header_padding(layout.align());
-            let alloc_size = layout.size() + padding + size_of::<*mut Self>();
-            /* allocate with cache manager */
-            if let Some(((cell_size, cell_count), idx)) = size_to_class(alloc_size) {
-                if let Some(ptr) = self.cache_alloc(cell_size, idx, padding) {
-                    ptr
-                } else if !self.is_slots_full() {
-                    self.new_cache_alloc(cell_size, cell_count, idx, padding)
+        let padding = calc_header_padding(layout.align());
+        let alloc_size = layout.size() + padding + size_of::<*mut Self>();
+        /* allocate with cache manager */
+        if let Some(((cell_size, cell_count), idx)) = size_to_class(alloc_size) {
+            if let Some(ptr) = self.cache_alloc(cell_size, idx, padding) {
+                ptr
+            } else if !self.is_slots_full() {
+                self.new_cache_alloc(cell_size, cell_count, idx, padding)
+            } else {
+                if let Some(mut next) = self.next_partial_free[idx] {
+                    let next = unsafe { next.as_mut() };
+                    next.cache_alloc(cell_size, idx, padding).unwrap()
                 } else {
-                    if let Some(mut next) = self.next_partial_free[idx] {
-                        next.as_mut().cache_alloc(cell_size, idx, padding).unwrap()
-                    } else {
-                        self.next_free
-                            .unwrap()
-                            .as_mut()
-                            .new_cache_alloc(cell_size, cell_count, idx, padding)
-                    }
+                    let next_free = unsafe { self.next_free.unwrap().as_mut() };
+                    next_free.new_cache_alloc(cell_size, cell_count, idx, padding)
                 }
             }
-            /* use buddy allocator for large object */
-            else {
-                (PAGE_SIZE * alloc_pages(layout.size().div_ceil(PAGE_SIZE))) as *mut u8
-            }
+        }
+        /* use buddy allocator for large object */
+        else {
+            (PAGE_SIZE * alloc_pages(layout.size().div_ceil(PAGE_SIZE))) as *mut u8
         }
     }
     fn dealloc(&mut self, ptr: *mut u8, layout: Layout) {
         let padding = calc_header_padding(layout.align());
         let alloc_size = layout.size() + padding + size_of::<*mut Self>();
 
-        unsafe {
-            if let Some((_, idx)) = size_to_class(alloc_size) {
-                let mgr_ptr = (ptr as *mut *mut Self)
+        if let Some((_, idx)) = size_to_class(alloc_size) {
+            let mgr_ptr = unsafe {
+                (ptr as *mut *mut Self)
                     .byte_sub(padding + size_of::<*mut Self>())
-                    .read();
-                let mgr = &mut *mgr_ptr;
-                let is_global = mgr.is_global_allocator();
+                    .read()
+            };
+            let mgr = unsafe { &mut *mgr_ptr };
+            let is_global = mgr.is_global_allocator();
 
-                for i in &mut mgr.caches {
-                    if let Some(mut cache) = *i
-                        && cache.as_ref().in_range(ptr)
-                    {
-                        /* object cache is full */
-                        if cache.as_ref().free_count == 0 {
-                            if !is_global && mgr.partial_counts[idx] == 0 {
-                                (*mgr_ptr).insert_to_partial_free_list(idx);
-                            }
-                            mgr.partial_counts[idx] += 1;
+            for i in &mut mgr.caches {
+                if let Some(cache) = i
+                    && unsafe { cache.as_ref().in_range(ptr) }
+                {
+                    let cache = unsafe { cache.as_mut() };
+                    /* object cache is full */
+                    if cache.free_count == 0 {
+                        if !is_global && mgr.partial_counts[idx] == 0 {
+                            unsafe { (*mgr_ptr).insert_to_partial_free_list(idx) };
                         }
-                        let cell_ptr = ptr.sub(padding + size_of::<*mut Self>());
-                        cache.as_mut().free_obj(cell_ptr);
-
-                        /* object cache is empty */
-                        if cache.as_ref().used_count == 0 {
-                            cache.as_ref().deallocate();
-                            *i = None;
-
-                            /* insert the manager to free list */
-                            if !is_global && mgr.is_slots_full() {
-                                mgr.insert_to_free_list();
-                            }
-                            mgr.used_slots -= 1;
-                            mgr.partial_counts[idx] -= 1;
-
-                            /* remove from partial free list when partial_counts decreases to 0 */
-                            if mgr.partial_counts[idx] == 0 {
-                                mgr.remove_from_partial_free_list(idx);
-                            }
-
-                            /* free the manager */
-                            if mgr.used_slots == 0
-                                && let Some(prev) = &mut mgr.prev
-                            {
-                                prev.as_mut().next = mgr.next;
-                                if let Some(next) = &mut mgr.next {
-                                    next.as_mut().prev = mgr.prev;
-                                }
-
-                                mgr.remove_from_free_list();
-                                self.dealloc(mgr_ptr as *mut u8, Layout::new::<Self>());
-                            }
-                        }
-
-                        return;
+                        mgr.partial_counts[idx] += 1;
                     }
+                    let cell_ptr = unsafe { ptr.sub(padding + size_of::<*mut Self>()) };
+                    cache.free_obj(cell_ptr);
+
+                    /* object cache is empty */
+                    if cache.used_count == 0 {
+                        cache.deallocate();
+                        *i = None;
+
+                        /* insert the manager to free list */
+                        if !is_global && mgr.is_slots_full() {
+                            mgr.insert_to_free_list();
+                        }
+                        mgr.used_slots -= 1;
+                        mgr.partial_counts[idx] -= 1;
+
+                        /* remove from partial free list when partial_counts decreases to 0 */
+                        if mgr.partial_counts[idx] == 0 {
+                            mgr.remove_from_partial_free_list(idx);
+                        }
+
+                        /* free the manager */
+                        if mgr.used_slots == 0
+                            && let Some(prev) = &mut mgr.prev
+                        {
+                            unsafe { prev.as_mut().next = mgr.next };
+                            if let Some(next) = &mut mgr.next {
+                                unsafe { next.as_mut().prev = mgr.prev };
+                            }
+
+                            mgr.remove_from_free_list();
+                            self.dealloc(mgr_ptr as *mut u8, Layout::new::<Self>());
+                        }
+                    }
+
+                    return;
                 }
-            } else {
-                free_pages(ptr as usize >> PAGE_BITS, layout.size().div_ceil(PAGE_SIZE));
             }
+        } else {
+            free_pages(ptr as usize >> PAGE_BITS, layout.size().div_ceil(PAGE_SIZE));
         }
     }
 }

@@ -93,6 +93,28 @@ impl VirtualFileSystem {
 }
 
 impl VirtualFileSystem {
+    pub fn create<P>(&mut self, path: P) -> Result<VfsFile, VfsError>
+    where
+        P: AsRef<Path>,
+    {
+        let path = path.as_ref();
+        debug_assert!(path.is_absolute());
+
+        let found_fs = self.find_mount_point(path);
+        let (fs_id, fs_info) = found_fs.ok_or(VfsError::NotMounted)?;
+
+        let path_in_fs = path.strip_prefix(&fs_info.mount_point).unwrap();
+        let inode = fs_info
+            .fs_instance
+            .create(path_in_fs)
+            .map_err(VfsError::FsError)?;
+
+        Ok(VfsFile {
+            inode,
+            offset: 0,
+            fs_id,
+        })
+    }
     pub fn open<P>(&mut self, path: P) -> Result<VfsFile, VfsError>
     where
         P: AsRef<Path>,

@@ -13,6 +13,10 @@ pub const SYSCALL_CLOSE: u64 = 5;
 pub const SYSCALL_SLEEP: u64 = 6;
 pub const SYSCALL_FORK: u64 = 7;
 pub const SYSCALL_UNAME: u64 = 8;
+pub const SYSCALL_GETPID: u64 = 9;
+pub const SYSCALL_GETPPID: u64 = 10;
+pub const SYSCALL_GETUID: u64 = 11;
+pub const SYSCALL_GETGID: u64 = 12;
 
 pub const SYSCALL_RET_OK: isize = 0;
 pub const SYSCALL_RET_ERR: isize = -1;
@@ -26,6 +30,10 @@ pub const SYSCALL_RET_ERR: isize = -1;
  * * SYSCALL_CLOSE
  * * SYSCALL_SLEEP
  * * SYSCALL_UNAME
+ * * SYSCALL_GETPID
+ * * SYSCALL_GETPPID
+ * * SYSCALL_GETUID
+ * * SYSCALL_GETGID
  */
 pub fn dispatch_with_task(
     current_task: &mut Task,
@@ -64,6 +72,22 @@ pub fn dispatch_with_task(
         SYSCALL_UNAME => {
             syscall_uname(current_task, a0);
             None
+        }
+        SYSCALL_GETPID => {
+            let pid = syscall_getpid(current_task);
+            Some(pid)
+        }
+        SYSCALL_GETPPID => {
+            let ppid = syscall_getppid(current_task);
+            Some(ppid)
+        }
+        SYSCALL_GETUID => {
+            let uid = syscall_getuid(current_task);
+            Some(uid)
+        }
+        SYSCALL_GETGID => {
+            let gid = syscall_getgid(current_task);
+            Some(gid)
         }
         _ => None,
     }
@@ -127,6 +151,22 @@ pub fn syscall_close(current_task: &mut Task, fd: u64) -> isize {
 pub fn syscall_sleep(current_task: &mut Task, timestamp: u64) {
     let next_time = crate::time::get_sys_time() + timestamp;
     current_task.next_schedule = Some(next_time);
+}
+
+pub fn syscall_getpid(current_task: &mut Task) -> u64 {
+    current_task.pid as u64
+}
+
+pub fn syscall_getppid(current_task: &mut Task) -> u64 {
+    current_task.ppid as u64
+}
+
+pub fn syscall_getuid(current_task: &mut Task) -> u64 {
+    current_task.uid as u64
+}
+
+pub fn syscall_getgid(current_task: &mut Task) -> u64 {
+    current_task.gid as u64
 }
 
 const UTS_STRING_LEN: usize = 65;
